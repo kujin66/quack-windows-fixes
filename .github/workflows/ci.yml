@@ -47,6 +47,33 @@ jobs:
           python3 -m pip install "gpubox==$GPUBOX_VERSION" cryptography pytest pyyaml
           python3 -m pytest -q .github/vast
 
+  build:
+    name: Wheel / ${{ matrix.os }}
+    if: github.event_name != 'pull_request_target'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, architecture: x64}
+          - {os: windows-latest, architecture: x64}
+          - {os: windows-11-arm, architecture: arm64}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13.17'
+          architecture: ${{ matrix.architecture }}
+      - name: Build and validate wheel
+        run: |
+          python -m pip install build pytest
+          python -m build --wheel
+          python -m pytest --confcutdir=tests/packaging tests/packaging -q
+
   changes:
     # Fork pull_request runs only the hosted checks; its target run handles GPU CI.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

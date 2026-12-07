@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Boolean, const_expr
+from cutlass import Boolean, Int32, Uint32, const_expr
 
 import quack.copy_utils as copy_utils
 from quack.epilogue.ops import ColVecLoad, EpiOp, RowVecLoad, TileLoad
@@ -75,7 +75,7 @@ class RotaryCosSinLoad(EpiOp):
             gCS = cute.local_tile(
                 mCS,
                 (tile_M, tile_N),
-                (m_tile, ctx.tile_coord_mnkl[1] % (head_dim // tile_N)),
+                (m_tile, Int32(Uint32(ctx.tile_coord_mnkl[1]) % (head_dim // tile_N))),
             )
         tDgCS = ctx.partition_for_epilogue_fn(gCS)
         tDcCS = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
@@ -199,8 +199,7 @@ class RotaryCosSinTMALoad(TileLoad):
     at column ``output_col % head_dim`` (redundant loads across heads hit L2).
     The smem stage then holds exactly the subtile-aligned cos/sin slice, so
     the whole TileLoad consumer path (S2R, staging, pipeline tx accounting)
-    is inherited unchanged. Dense-only for now (TMA loads have no varlen_m
-    ragged-descriptor path; use the LDG op under varlen).
+    is inherited unchanged (including varlen_m via offset_batch_epi).
     """
 
     def __init__(self, name):
@@ -229,12 +228,8 @@ class RotaryCosSinTMALoad(TileLoad):
         varlen_manager,
         epi_pipeline,
     ):
-        assert not varlen_manager.varlen_m, (
-            "RotaryCosSinTMALoad does not support varlen_m; use "
-            "rotary_cos_sin_load(name, tma=False) (rope_table_ldg_epi / qk_rope_ldg_epi)"
-        )
-        # The TMA prep appends a stride-0 batch mode; slice it off (all
-        # batches share the table).
+        # Dense: the TMA prep appends a stride-0 batch mode (all batches share
+        # the table). varlen_m: rank-2 (total_m, head_dim) offset by cu_seqlens_m.
         tensor = varlen_manager.offset_batch_epi(getattr(params, self.name), tile_coord_mnkl[3])
         head_dim = const_expr(tensor.shape[1])
         tile_M, tile_N = gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1]
@@ -286,7 +281,7 @@ class RotaryCosSinTMALoad(TileLoad):
             (tile_M, tile_N),
             epi_tile,
             smem_tensor,
-            (tile_coord_mnkl[0], tile_coord_mnkl[1] % (head_dim // tile_N)),
+            (tile_coord_mnkl[0], Int32(Uint32(tile_coord_mnkl[1]) % (head_dim // tile_N))),
         )
         return copy_utils.tma_producer_copy_fn(copy_tile_fn, epi_pipeline)
 
@@ -455,17 +450,20 @@ def _sincos_turns(t, lo):
     # identical to t + M; ptxas strength-reduces it back to FADD) so the
     # SM100 loop vectorizer scalarizes it: written as arith `(t + M) - M`,
     # t gets two vectorized-arith consumers, the dataflow shape that
-    # heap-corrupts the closed vectorizer pass (segfault/double-free/compile
-    # hang; minimal repro `pack(x1 + t, x2 + t)`). Same reason the sin/cos
-    # below are separate calls, not the fused two-result cute.math.sincos.
+    # heap-corrupts the closed vectorizer pass on cutlass-dsl 4.8.1
+    # (segfault/double-free/compile hang; minimal repro `pack(x1 + t, x2 + t)`;
+    # fixed in 4.9.0, where the fma form still saves ~8 SASS instructions).
+    # Same reason the sin/cos below are separate calls, not the fused
+    # two-result cute.math.sincos.
     q = cute.math.fma(t, 1.0, 12582912.0) - 12582912.0
     r = (t - q) + lo  # theta mod 1, plus the compensation term
     # sin.approx wants radians and ptxas rescales by 1/2pi for MUFU; the
     # cancelling multiply pair is PTX's toll — there is no turns-domain PTX.
     # Separate sin/cos calls, NOT cute.math.sincos: the SM100 loop vectorizer
     # (the vectorize=True pair loop in gemm_epilogue) segfaults the MLIR
-    # compiler on the fused two-result op. Identical SASS either way — ptxas
-    # shares the FMUL.RZ between the MUFU.SIN/MUFU.COS pair of one argument.
+    # compiler on the fused two-result op (4.8.1; fixed in 4.9.0). Identical
+    # SASS either way — ptxas shares the FMUL.RZ between the MUFU.SIN/MUFU.COS
+    # pair of one argument.
     r_rad = r * 6.283185307179586
     s = cute.math.sin(r_rad, fastmath=True)
     c = cute.math.cos(r_rad, fastmath=True)

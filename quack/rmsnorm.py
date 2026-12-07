@@ -2,7 +2,7 @@
 
 import math
 from typing import Optional, Tuple, Type
-from functools import partial
+from functools import lru_cache, partial
 
 import cuda.bindings.driver as cuda
 
@@ -18,14 +18,20 @@ from torch import Tensor
 import quack.utils as utils
 import quack.copy_utils as copy_utils
 import quack.layout_utils as layout_utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import (
+    common_vecsize,
+    ensure_last_dim_contiguous,
+    make_fake_tensor as fake_tensor,
+    tensor_align_elems,
+    validate_writable_output,
+)
 from quack.dsl import cute_op
 
-from quack.pipeline import make_pipeline_state, PipelineStasAsync
+from quack.pipeline import PipelineStasAsync
 from quack.reduce import row_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
-from quack.cute_dsl_utils import torch2cute_dtype_map
+from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
 from quack.autotuner import autotune, AutotuneConfig
 from quack.rmsnorm_config import (
     RmsNormBwdConfig,
@@ -35,8 +41,12 @@ from quack.rmsnorm_config import (
     get_sm_count,
     prune_invalid_rmsnorm_bwd_configs,
     prune_invalid_rmsnorm_fwd_configs,
+    resolve_rmsnorm_bwd_config,
+    resolve_rmsnorm_fwd_config,
+    rmsnorm_bwd_tuning_key,
+    rmsnorm_fwd_tuning_key,
 )
-from cutlass.base_dsl.enums import Arch
+from cutlass import Arch
 
 
 def _bucket_T_hint(T_hint: int) -> int:
@@ -71,16 +81,24 @@ class RMSNorm(ReductionBase):
         is_layernorm: bool = False,
         weight_offset: float = 0.0,
         config: Optional["RmsNormFwdConfig"] = None,
+        res_dtype: Optional[Type[cutlass.Numeric]] = None,
+        vecsize: Optional[int] = None,
     ):
         super().__init__(dtype, N, stage=2 if is_layernorm else 1)
         self.is_layernorm = is_layernorm
         # Constant added to the weight in fp32 before scaling (Gemma-style
         # "out = x_hat * (1 + w)" uses weight_offset=1.0). Baked in at compile time.
         self.weight_offset = weight_offset
-        if config is None:
-            config = RmsNormFwdConfig.from_analytical_heuristic(
-                N, dtype.width, is_layernorm=is_layernorm
-            )
+        res_width = res_dtype.width if res_dtype is not None else 0
+        config = resolve_rmsnorm_fwd_config(
+            N,
+            dtype.width,
+            res_width=res_width,
+            vecsize=vecsize,
+            is_layernorm=is_layernorm,
+            config=config,
+        )
+        self._expected_vecsize = vecsize
         self.config = config
         self.reload_from = config.reload_from
         self.delay_w_load = config.delay_w_load
@@ -100,9 +118,7 @@ class RMSNorm(ReductionBase):
         if arch < Arch.sm_90:
             self.cluster_n = 1
             return
-        # SM12x supports cluster up to 8
-        max_cluster = 8 if arch.major == 12 else 16
-        self.cluster_n = min(self._cluster_n_val, max_cluster)
+        self.cluster_n = min(self._cluster_n_val, max_cluster_size(arch.major))
 
     @cute.jit
     def __call__(
@@ -123,7 +139,11 @@ class RMSNorm(ReductionBase):
         largest_dtype_width = const_expr(
             max(*(t.element_type.width for t in [mX, mRes, mW, mB, mO, mResO] if t is not None))
         )
-        vecsize = math.gcd(self.N, 128 // largest_dtype_width)
+        vecsize = const_expr(
+            self._expected_vecsize
+            if self._expected_vecsize is not None
+            else math.gcd(self.N, 128 // largest_dtype_width)
+        )
         self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
@@ -139,7 +159,19 @@ class RMSNorm(ReductionBase):
         ]
         num_heads = mX.shape[1] if const_expr(cute.rank(mX) == 3) else 1
         self.kernel(
-            mX, mW, mB, mRes, mO, mResO, mRstd, mMean, eps, tiler_mn, tiled_copy, threads_per_row
+            mX,
+            mW,
+            mB,
+            mRes,
+            mO,
+            mResO,
+            mRstd,
+            mMean,
+            eps,
+            tiler_mn,
+            tiled_copy,
+            threads_per_row,
+            vecsize,
         ).launch(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, num_heads],
             block=[num_threads, 1, 1],
@@ -162,13 +194,14 @@ class RMSNorm(ReductionBase):
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, bidz = cute.arch.block_idx()
         cluster_y = const_expr(0) if const_expr(self.cluster_n == 1) else cute.arch.block_idx()[1]
         tv_layout = tiled_copy.layout_tv_tiled
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sX = smem.allocate_tensor(
             mX.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
         )
@@ -234,12 +267,23 @@ class RMSNorm(ReductionBase):
         # Each copy will use the same predicate
         copy = partial(copy_utils.copy, pred=tXpX)
 
+        # cp.async requires >= 4 bytes (32 bits) per transaction and auto-zeros OOB
+        # lanes; synchronous copies need explicit OOB zero-fill for the reductions.
+        use_async_x = const_expr(vecsize * mX.element_type.width >= 32)
+        use_async_res = const_expr(mRes is not None and vecsize * mRes.element_type.width >= 32)
+        use_async = const_expr(use_async_x or use_async_res)
+
         row = tXcX[0][0]
         if row < shape[0]:
-            copy(tXgX, tXsX, is_async=True)
+            copy(tXgX, tXsX, is_async=use_async_x)
+            if const_expr(not use_async_x and not is_even_N):
+                utils.fill_oob(tXsX, tXpX, mX.element_type.zero)
             if const_expr(mRes is not None):
-                copy(tXgRes, tXsRes, is_async=True)
-        cute.arch.cp_async_commit_group()
+                copy(tXgRes, tXsRes, is_async=use_async_res)
+                if const_expr(not use_async_res and not is_even_N):
+                    utils.fill_oob(tXsRes, tXpX, mRes.element_type.zero)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
 
         if const_expr(not self.delay_w_load):
             if const_expr(mW is not None):
@@ -247,7 +291,8 @@ class RMSNorm(ReductionBase):
             if const_expr(mB is not None):
                 copy(tXgB, tXrB)
 
-        cute.arch.cp_async_wait_group(0)
+        if const_expr(use_async):
+            cute.arch.cp_async_wait_group(0)
         cute.autovec_copy(tXsX, tXrX)
         x = tXrX.load().to(cute.Float32)
         if const_expr(mRes is not None):
@@ -287,10 +332,12 @@ class RMSNorm(ReductionBase):
                     cute.autovec_copy(tXsRes, tXrRes)
                     x += tXrRes.load().to(cute.Float32)
             elif const_expr(self.reload_from == "gmem"):
-                copy(tXgX, tXrX)
+                if row < shape[0]:
+                    copy(tXgX, tXrX)
                 x = tXrX.load().to(cute.Float32)
                 if const_expr(mRes is not None):
-                    copy(tXgRes, tXrRes)
+                    if row < shape[0]:
+                        copy(tXgRes, tXrRes)
                     x += tXrRes.load().to(cute.Float32)
             x_centered = x - mean
             if const_expr(not is_even_N):
@@ -341,9 +388,10 @@ class RMSNorm(ReductionBase):
                 if const_expr(mRes is not None):
                     cute.autovec_copy(tXsRes, tXrRes)
             else:
-                copy(tXgX, tXrX)
-                if const_expr(mRes is not None):
-                    copy(tXgRes, tXrRes)
+                if row < shape[0]:
+                    copy(tXgX, tXrX)
+                    if const_expr(mRes is not None):
+                        copy(tXgRes, tXrRes)
             x = tXrX.load().to(cute.Float32)
             if const_expr(mRes is not None):
                 x += tXrRes.load().to(cute.Float32)
@@ -360,6 +408,89 @@ class RMSNorm(ReductionBase):
         tXrO.store(y.to(tXrO.element_type))
         if row < shape[0]:
             copy(tXrO, tXgO)
+
+
+def _launch_rmsnorm_fwd(
+    x: Tensor,
+    weight: Optional[Tensor],
+    out: Tensor,
+    bias: Optional[Tensor],
+    rstd: Optional[Tensor],
+    mean: Optional[Tensor],
+    residual: Optional[Tensor],
+    residual_out: Optional[Tensor],
+    eps: float,
+    is_layernorm: bool,
+    per_head: bool,
+    weight_offset: float,
+    config: Optional[RmsNormFwdConfig] = None,
+) -> None:
+    if x.numel() == 0:
+        if x.size(0) == 0 or (x.ndim == 3 and x.size(1) == 0):
+            return
+        if x.size(-1) == 0:
+            raise ValueError("RMSNorm/LayerNorm requires N > 0 for non-empty batches")
+    N = x.size(-1)
+    dtype = torch2cute_dtype_map[x.dtype]
+    out_dtype = torch2cute_dtype_map[out.dtype]
+    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
+    bias_dtype = torch2cute_dtype_map[bias.dtype] if bias is not None else None
+    res_dtype = torch2cute_dtype_map[residual.dtype] if residual is not None else None
+    res_out_dtype = torch2cute_dtype_map[residual_out.dtype] if residual_out is not None else None
+    has_rstd, has_mean = rstd is not None, mean is not None
+    # Fast path: let TVM-FFI validate strides and pointer alignment in C++ on cache hit.
+    # Speculative resolution with the default vecsize may raise a smem ValueError on an
+    # explicit/tight config that still fits under the actual tensor's smaller vecsize, so
+    # keep it inside the try block and let the general path below be authoritative.
+    base_key = (
+        dtype,
+        out_dtype,
+        res_dtype,
+        weight_dtype,
+        bias_dtype,
+        res_out_dtype,
+        N,
+        has_rstd,
+        has_mean,
+        is_layernorm,
+        per_head,
+        weight_offset,
+    )
+    try:
+        default_vec, default_cfg = _resolve_fwd_launch(
+            dtype,
+            out_dtype,
+            res_dtype,
+            weight_dtype,
+            bias_dtype,
+            res_out_dtype,
+            N,
+            is_layernorm,
+            config,
+            None,
+        )
+        if (
+            compiled := _compile_rmsnorm_fwd_kernel.cache.get((*base_key, default_vec, default_cfg))
+        ) is not None:
+            compiled(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
+            return
+    except ValueError:
+        pass
+    validate_writable_output(out, "out")
+    if residual_out is not None:
+        validate_writable_output(residual_out, "residual_out")
+    if rstd is not None:
+        validate_writable_output(rstd, "rstd")
+    if mean is not None:
+        validate_writable_output(mean, "mean")
+    x = ensure_last_dim_contiguous(x)
+    weight = ensure_last_dim_contiguous(weight)
+    bias = ensure_last_dim_contiguous(bias)
+    residual = ensure_last_dim_contiguous(residual)
+    vecsize = common_vecsize(N, x, out, weight, bias, residual, residual_out)
+    _compile_rmsnorm_fwd(*base_key, config, vecsize)(
+        x, weight, bias, residual, out, residual_out, rstd, mean, eps
+    )
 
 
 @cute_op(
@@ -398,32 +529,51 @@ def _rmsnorm_fwd(
         assert weight.dtype in supported_types, "Weight must be float32, float16 or bfloat16"
     if residual is not None:
         assert residual.dtype in supported_types, "Residual must be float16, bfloat16, or float32"
-    if x.numel() == 0:
-        return
-
-    N = x.size(-1)
     per_head = (weight is not None and weight.dim() == 2) or (bias is not None and bias.dim() == 2)
-    dtype, out_dtype, weight_dtype, bias_dtype, res_dtype, res_out_dtype = [
-        torch2cute_dtype_map[t.dtype] if t is not None else None
-        for t in [x, out, weight, bias, residual, residual_out]
-    ]
-    _compile_rmsnorm_fwd(
-        dtype,
-        out_dtype,
-        res_dtype,
-        weight_dtype,
-        bias_dtype,
-        res_out_dtype,
-        N,
-        rstd is not None,
-        mean is not None,
+    _launch_rmsnorm_fwd(
+        x,
+        weight,
+        out,
+        bias,
+        rstd,
+        mean,
+        residual,
+        residual_out,
+        eps,
         is_layernorm,
         per_head,
         weight_offset,
-    )(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
+    )
 
 
-@jit_cache
+@lru_cache(maxsize=None)
+def _resolve_fwd_launch(
+    dtype,
+    out_dtype,
+    res_dtype,
+    weight_dtype,
+    bias_dtype,
+    res_out_dtype,
+    N,
+    is_layernorm,
+    config,
+    vecsize=None,
+):
+    dtypes = (dtype, out_dtype, res_dtype, weight_dtype, bias_dtype, res_out_dtype)
+    if vecsize is None:
+        vecsize = math.gcd(N, 128 // max(dt.width for dt in dtypes if dt is not None))
+    res_width = res_dtype.width if res_dtype is not None else 0
+    config = resolve_rmsnorm_fwd_config(
+        N,
+        dtype.width,
+        res_width=res_width,
+        vecsize=vecsize,
+        is_layernorm=is_layernorm,
+        config=config,
+    )
+    return vecsize, config
+
+
 def _compile_rmsnorm_fwd(
     dtype,
     out_dtype,
@@ -438,12 +588,62 @@ def _compile_rmsnorm_fwd(
     per_head,
     weight_offset=0.0,
     config: Optional[RmsNormFwdConfig] = None,
+    vecsize: Optional[int] = None,
+):
+    # Resolve and validate on the host before jit_cache submits work to the
+    # compile pool. Only resolution is lru-cached; _compile_rmsnorm_fwd_kernel
+    # owns the jit_cache directly so cache_clear() / through_pool work cleanly.
+    vecsize, config = _resolve_fwd_launch(
+        dtype,
+        out_dtype,
+        res_dtype,
+        weight_dtype,
+        bias_dtype,
+        res_out_dtype,
+        N,
+        is_layernorm,
+        config,
+        vecsize,
+    )
+    return _compile_rmsnorm_fwd_kernel(
+        dtype,
+        out_dtype,
+        res_dtype,
+        weight_dtype,
+        bias_dtype,
+        res_out_dtype,
+        N,
+        has_rstd,
+        has_mean,
+        is_layernorm,
+        per_head,
+        weight_offset,
+        vecsize,
+        config,
+    )
+
+
+@jit_cache
+def _compile_rmsnorm_fwd_kernel(
+    dtype,
+    out_dtype,
+    res_dtype,
+    weight_dtype,
+    bias_dtype,
+    res_out_dtype,
+    N,
+    has_rstd,
+    has_mean,
+    is_layernorm,
+    per_head,
+    weight_offset,
+    vecsize,
+    config,
 ):
     batch_sym = cute.sym_int()
     head_sym = cute.sym_int() if per_head else None
     batch_shape = (batch_sym, head_sym) if per_head else (batch_sym,)
-    all_dtypes = [dtype, out_dtype, res_dtype, weight_dtype, bias_dtype, res_out_dtype]
-    div = math.gcd(N, *(128 // dt.width for dt in all_dtypes if dt is not None))
+    div = vecsize
     x_cute, out_cute, res_cute, res_out_cute = [
         fake_tensor(dt, (*batch_shape, N), div)
         for dt in [dtype, out_dtype, res_dtype, res_out_dtype]
@@ -455,7 +655,15 @@ def _compile_rmsnorm_fwd(
     rstd_cute = fake_tensor(Float32, batch_shape) if has_rstd else None
     mean_cute = fake_tensor(Float32, batch_shape) if has_mean else None
     return cute.compile(
-        RMSNorm(dtype, N, is_layernorm=is_layernorm, weight_offset=weight_offset, config=config),
+        RMSNorm(
+            dtype,
+            N,
+            is_layernorm=is_layernorm,
+            weight_offset=weight_offset,
+            config=config,
+            res_dtype=res_dtype,
+            vecsize=vecsize,
+        ),
         x_cute,
         weight_cute,
         bias_cute,
@@ -485,13 +693,15 @@ def rmsnorm_fwd(
     # and torch.compile unhappy. Also allocate memory for out and residual_out if they are None
     # so that _layer_norm_fwd_impl doesn't have to return them.
     out_dtype = x.dtype if out_dtype is None else out_dtype
-    out = torch.empty_like(x, dtype=out_dtype)
+    out = torch.empty_like(x, dtype=out_dtype, memory_format=torch.contiguous_format)
     rstd = torch.empty(*x.shape[:-1], device=x.device, dtype=torch.float32) if store_rstd else None
     if residual is not None and residual_dtype is None:
         residual_dtype = residual.dtype
     if residual is not None or (residual_dtype is not None and residual_dtype != x.dtype):
         residual_out = torch.empty_like(
-            x, dtype=residual_dtype if residual_dtype is not None else x.dtype
+            x,
+            dtype=residual_dtype if residual_dtype is not None else x.dtype,
+            memory_format=torch.contiguous_format,
         )
     else:
         residual_out = None
@@ -510,6 +720,7 @@ def rmsnorm_fwd(
     configs=[AutotuneConfig(config=c) for c in get_all_fwd_configs()],
     key=["is_layernorm", "per_head"],
     prune_configs_by={"early_config_prune": prune_invalid_rmsnorm_fwd_configs},
+    extra_key_fn=rmsnorm_fwd_tuning_key,
 )
 def rmsnorm_fwd_tuned(
     x: Tensor,
@@ -538,26 +749,21 @@ def rmsnorm_fwd_tuned(
             "rmsnorm_fwd_tuned requires a config (provided automatically by "
             "the @autotune decorator). Use rmsnorm_fwd for the un-tuned path."
         )
-    N = x.size(-1)
-    dtype, out_dtype, weight_dtype, bias_dtype, res_dtype, res_out_dtype = [
-        torch2cute_dtype_map[t.dtype] if t is not None else None
-        for t in [x, out, weight, bias, residual, residual_out]
-    ]
-    _compile_rmsnorm_fwd(
-        dtype,
-        out_dtype,
-        res_dtype,
-        weight_dtype,
-        bias_dtype,
-        res_out_dtype,
-        N,
-        rstd is not None,
-        mean is not None,
+    _launch_rmsnorm_fwd(
+        x,
+        weight,
+        out,
+        bias,
+        rstd,
+        mean,
+        residual,
+        residual_out,
+        eps,
         is_layernorm,
         per_head,
         weight_offset,
         config=config,
-    )(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
+    )
 
 
 def rmsnorm_ref(x, w=None, bias=None, residual=None, eps=1e-6, weight_offset=0.0):
@@ -606,6 +812,8 @@ class RMSNormBackward(ReductionBase):
         weight_offset: float = 0.0,
         num_acc: int = 1,
         config: Optional["RmsNormBwdConfig"] = None,
+        vecsize: Optional[int] = None,
+        tma_aligned: bool = True,
     ):
         # stage counts sync stages: double-buffering across row iterations => 2.
         # Each row reduces 1 value (mean(x_hat * wdy)) for RMSNorm, 2 for LayerNorm
@@ -616,10 +824,19 @@ class RMSNormBackward(ReductionBase):
         self.weight_offset = weight_offset
         super().__init__(dtype, N, stage=2, reduction_dtype=Float32)
         dout_width = dout_dtype.width if dout_dtype is not None else dtype.width
-        if config is None:
-            config = RmsNormBwdConfig.from_analytical_heuristic(
-                N, dtype.width, dout_width, T_hint=T_hint, num_acc=num_acc
-            )
+        config = resolve_rmsnorm_bwd_config(
+            N,
+            dtype.width,
+            dout_width,
+            vecsize=vecsize,
+            per_head=per_head,
+            is_layernorm=is_layernorm,
+            T_hint=T_hint,
+            num_acc=num_acc,
+            config=config,
+            tma_aligned=tma_aligned,
+        )
+        self._expected_vecsize = vecsize
         self.config = config
         self.reload_wdy = config.reload_wdy
         self.reload_x = config.reload_x
@@ -627,16 +844,10 @@ class RMSNormBackward(ReductionBase):
         self._num_threads_val = config.num_threads
         self._threads_per_row_val = config.threads_per_row
         self._cluster_n_val = config.cluster_n
-        tile_n = N // max(1, config.cluster_n)
-        row_bytes_x = tile_n * dtype.width // 8
-        row_bytes_do = tile_n * dout_width // 8
-        self.USE_TMA = (
-            config.use_tma and not per_head and row_bytes_x % 16 == 0 and row_bytes_do % 16 == 0
+        self.USE_TMA = config.uses_tma(
+            N, dtype.width, dout_width, per_head, tma_aligned=tma_aligned
         )
         self._can_use_tma = self.USE_TMA
-        if self.N > 128 * 1024 and self.dtype.width >= 32:
-            # Not enough smem
-            raise ValueError("RMSNormBackward does not support N > 128k with dtype >= 32 bits")
 
     def _num_threads(self):
         return self._num_threads_val
@@ -650,8 +861,7 @@ class RMSNormBackward(ReductionBase):
         if arch < Arch.sm_90:
             self.cluster_n = 1
             return
-        max_cluster = 8 if arch.major == 12 else 16
-        self.cluster_n = min(self._cluster_n_val, max_cluster)
+        self.cluster_n = min(self._cluster_n_val, max_cluster_size(arch.major))
 
     @cute.jit
     def __call__(
@@ -676,7 +886,11 @@ class RMSNormBackward(ReductionBase):
         largest_dtype_width = const_expr(
             max(*(t.element_type.width for t in [mX, mW, mdO, mdResO, mdX, mdRes] if t is not None))
         )
-        vecsize = math.gcd(self.N, 128 // largest_dtype_width)
+        vecsize = const_expr(
+            self._expected_vecsize
+            if self._expected_vecsize is not None
+            else math.gcd(self.N, 128 // largest_dtype_width)
+        )
         self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
@@ -713,6 +927,7 @@ class RMSNormBackward(ReductionBase):
             tiler_mn,
             tiled_copy,
             threads_per_row,
+            vecsize,
         ).launch(
             grid=[num_blocks, self.cluster_n, num_heads],
             block=[num_threads, 1, 1],
@@ -740,6 +955,7 @@ class RMSNormBackward(ReductionBase):
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         warp_id = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -767,7 +983,7 @@ class RMSNormBackward(ReductionBase):
 
         idX = cute.make_identity_tensor(shape)
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         USE_TMA = const_expr(self.USE_TMA)
         n_smem_stages = const_expr(self.config.smem_stages)
         smem_layout = cute.make_ordered_layout(
@@ -922,10 +1138,20 @@ class RMSNormBackward(ReductionBase):
         # This CTA is both producer and consumer of the reduction buffers: the producer
         # view gates publishing on the empty barriers, the consumer view tracks the
         # full-barrier phase. Both advance in lockstep, one stage per row iteration.
-        prod_state_reduce = make_pipeline_state(pipeline.PipelineUserType.Producer, self.stage)
-        cons_state_reduce = make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stage)
+        prod_state_reduce = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.stage
+        )
+        cons_state_reduce = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.stage
+        )
         next_wave_work_id = (NUM_PIPE_STAGES - 1) * gdim
         next_wave_row_id = next_wave_work_id * tiler_mn[0]
+
+        # cp.async requires >= 4 bytes (32 bits) per transaction and auto-zeros OOB
+        # columns; synchronous copies need explicit OOB zero-fill for the reductions.
+        use_async_x = const_expr(vecsize * mX.element_type.width >= 32)
+        use_async_do = const_expr(vecsize * mdO.element_type.width >= 32)
+        use_async = const_expr(use_async_x or use_async_do)
 
         M_ceil = cute.ceil_div(M, tiler_mn[0])
         if const_expr(USE_TMA):
@@ -960,13 +1186,25 @@ class RMSNormBackward(ReductionBase):
                     copy(
                         tXgX[None, None, None, init_bidx],
                         tXsX[None, None, None, producer_state.index],
-                        is_async=True,
+                        is_async=use_async_x,
                     )
+                    if const_expr(not use_async_x and not is_even_N):
+                        utils.fill_oob(
+                            tXsX[None, None, None, producer_state.index],
+                            tXpX,
+                            fill_value=mX.element_type.zero,
+                        )
                     copy(
                         tXgdO[None, None, None, init_bidx],
                         tXsdO[None, None, None, producer_state.index],
-                        is_async=True,
+                        is_async=use_async_do,
                     )
+                    if const_expr(not use_async_do and not is_even_N):
+                        utils.fill_oob(
+                            tXsdO[None, None, None, producer_state.index],
+                            tXpX,
+                            fill_value=mdO.element_type.zero,
+                        )
                 else:
                     if const_expr(tiler_mn[0] > 1):
                         utils.fill_oob(
@@ -979,7 +1217,8 @@ class RMSNormBackward(ReductionBase):
                             None,
                             fill_value=mdO.element_type.zero,
                         )
-                cute.arch.cp_async_commit_group()
+                if const_expr(use_async):
+                    cute.arch.cp_async_commit_group()
                 producer_state.advance()
 
         for bidx in cutlass.range(bidx_start, cute.ceil_div(M, tiler_mn[0]), gdim):
@@ -1012,13 +1251,25 @@ class RMSNormBackward(ReductionBase):
                     copy(
                         tXgX[None, None, None, ahead_bidx],
                         tXsX[None, None, None, producer_state.index],
-                        is_async=True,
+                        is_async=use_async_x,
                     )
+                    if const_expr(not use_async_x and not is_even_N):
+                        utils.fill_oob(
+                            tXsX[None, None, None, producer_state.index],
+                            tXpX,
+                            fill_value=mX.element_type.zero,
+                        )
                     copy(
                         tXgdO[None, None, None, ahead_bidx],
                         tXsdO[None, None, None, producer_state.index],
-                        is_async=True,
+                        is_async=use_async_do,
                     )
+                    if const_expr(not use_async_do and not is_even_N):
+                        utils.fill_oob(
+                            tXsdO[None, None, None, producer_state.index],
+                            tXpX,
+                            fill_value=mdO.element_type.zero,
+                        )
                 else:
                     if const_expr(tiler_mn[0] > 1):
                         utils.fill_oob(
@@ -1031,7 +1282,8 @@ class RMSNormBackward(ReductionBase):
                             None,
                             fill_value=mdO.element_type.zero,
                         )
-                cute.arch.cp_async_commit_group()
+                if const_expr(use_async):
+                    cute.arch.cp_async_commit_group()
                 producer_state.advance()
             rstd = cutlass.Float.zero
             row_mean = cutlass.Float.zero
@@ -1046,7 +1298,7 @@ class RMSNormBackward(ReductionBase):
                     tXrdResO.fill(0.0)
             if const_expr(USE_TMA):
                 tma_pipeline.consumer_wait(consumer_state)
-            else:
+            elif const_expr(use_async):
                 cute.arch.cp_async_wait_group(const_expr(NUM_PIPE_STAGES - 1))
             smem_stage = consumer_state.index
             cute.autovec_copy(tXsX[None, None, None, smem_stage], tXrX)
@@ -1153,7 +1405,10 @@ class RMSNormBackward(ReductionBase):
 
         if const_expr(tiler_mn[0] > 1):
             if const_expr(mdW is not None):
-                # reduction of dw_partial within the same threadblock
+                # Reduction of dw_partial across rows within the same CTA, reusing
+                # the contiguous sX + sdO smem region (which is dead after the main
+                # loop and always holds >= 4 * tile_elems bytes even at stages=1
+                # for 16-bit x + dout, since 2*T + pad + 2*T >= 4*T).
                 sdW = cute.make_tensor(
                     cute.recast_ptr(sX.iterator, dtype=cute.Float32),
                     cute.make_ordered_layout(tiler_mn, order=(1, 0)),
@@ -1203,6 +1458,128 @@ class RMSNormBackward(ReductionBase):
 
         if const_expr(self.cluster_n > 1):
             pipeline_reduce.producer_tail(prod_state_reduce)
+
+
+def _launch_rmsnorm_bwd(
+    x: Tensor,
+    weight: Optional[Tensor],
+    dout: Tensor,
+    rstd: Tensor,
+    dx: Tensor,
+    dw_partial: Optional[Tensor],
+    db_partial: Optional[Tensor],
+    dresidual_out: Optional[Tensor],
+    dresidual: Optional[Tensor],
+    sm_count: Optional[int],
+    per_head: bool,
+    has_dw_partial: bool,
+    has_db_partial: bool,
+    mean: Optional[Tensor],
+    T_hint: int,
+    is_layernorm: bool,
+    weight_offset: float,
+    config: Optional[RmsNormBwdConfig] = None,
+) -> None:
+    if x.numel() == 0:
+        if dw_partial is not None:
+            dw_partial.zero_()
+        if db_partial is not None:
+            db_partial.zero_()
+        return
+    if dw_partial is None and db_partial is None:
+        assert sm_count is not None
+    else:
+        sm_count = dw_partial.shape[0] if dw_partial is not None else db_partial.shape[0]
+    N = x.size(-1)
+    dtype = torch2cute_dtype_map[x.dtype]
+    dout_dtype = torch2cute_dtype_map[dout.dtype]
+    dx_dtype = torch2cute_dtype_map[dx.dtype]
+    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
+    dres_dtype = torch2cute_dtype_map[dresidual.dtype] if dresidual is not None else None
+    dres_out_dtype = (
+        torch2cute_dtype_map[dresidual_out.dtype] if dresidual_out is not None else None
+    )
+    # Fast path: let TVM-FFI validate strides and pointer alignment (including 16B TMA alignment)
+    # in C++ on cache hit. Speculative resolution stays inside the try block because a larger
+    # default vecsize can round tile_n over smem capacity even when the real tensor's smaller
+    # vecsize fits. TVM-FFI skips stride checks for extent-1 axes, so guard M == 1 for TMA.
+    base_key = (
+        N,
+        dtype,
+        dout_dtype,
+        dx_dtype,
+        weight_dtype,
+        has_db_partial,
+        dres_dtype,
+        dres_out_dtype,
+        has_dw_partial,
+        per_head,
+    )
+    row_tma_aligned = (
+        not per_head and (N * dtype.width) % 128 == 0 and (N * dout_dtype.width) % 128 == 0
+    )
+    default_tma = row_tma_aligned and (
+        x.size(0) > 1
+        or ((x.stride(0) * x.element_size()) | (dout.stride(0) * dout.element_size())) & 15 == 0
+    )
+    try:
+        default_vec, default_cfg = _resolve_bwd_launch(
+            *base_key, T_hint, is_layernorm, config, None, default_tma
+        )
+        if (
+            compiled := _compile_rmsnorm_bwd_kernel.cache.get(
+                (*base_key, is_layernorm, weight_offset, default_vec, default_cfg, default_tma)
+            )
+        ) is not None:
+            compiled(
+                x,
+                weight,
+                dout,
+                dresidual_out,
+                rstd,
+                mean,
+                dx,
+                dw_partial,
+                dresidual,
+                db_partial,
+                sm_count,
+            )
+            return
+    except ValueError:
+        pass
+    validate_writable_output(dx, "dx")
+    if dresidual is not None:
+        validate_writable_output(dresidual, "dresidual")
+    if dw_partial is not None:
+        validate_writable_output(dw_partial, "dw_partial")
+    if db_partial is not None:
+        validate_writable_output(db_partial, "db_partial")
+    x = ensure_last_dim_contiguous(x)
+    dout = ensure_last_dim_contiguous(dout)
+    weight = ensure_last_dim_contiguous(weight)
+    dresidual_out = ensure_last_dim_contiguous(dresidual_out)
+    rstd = ensure_last_dim_contiguous(rstd)
+    mean = ensure_last_dim_contiguous(mean)
+    vecsize = common_vecsize(N, x, dout, dx, weight, dresidual, dresidual_out)
+    for t in (dw_partial, db_partial):
+        if t is not None:
+            t_align = tensor_align_elems(t)
+            if t_align < 4:
+                vecsize = math.gcd(vecsize, t_align)
+    tma_aligned = (
+        row_tma_aligned
+        and tensor_align_elems(x) * x.element_size() == 16
+        and tensor_align_elems(dout) * dout.element_size() == 16
+    )
+    _compile_rmsnorm_bwd(
+        *base_key,
+        T_hint=T_hint,
+        is_layernorm=is_layernorm,
+        weight_offset=weight_offset,
+        config=config,
+        vecsize=vecsize,
+        tma_aligned=tma_aligned,
+    )(x, weight, dout, dresidual_out, rstd, mean, dx, dw_partial, dresidual, db_partial, sm_count)
 
 
 @cute_op(
@@ -1256,37 +1633,64 @@ def _rmsnorm_bwd(
     if dresidual is not None:
         assert dresidual.shape == x.shape
         assert dresidual.dtype in supported_types, "Residual must be float16, bfloat16, or float32"
-    if x.numel() == 0:
-        return
-
-    N = x.size(-1)
-    if dw_partial is None and db_partial is None:
-        assert sm_count is not None
-    else:
-        sm_count = dw_partial.shape[0] if dw_partial is not None else db_partial.shape[0]
-    dtype, dout_dtype, dx_dtype, weight_dtype, dres_dtype, dres_out_dtype = [
-        torch2cute_dtype_map[t.dtype] if t is not None else None
-        for t in [x, dout, dx, weight, dresidual, dresidual_out]
-    ]
     T_hint = _bucket_T_hint(int(x.size(0)) if not isinstance(x.size(0), torch.SymInt) else 0)
-    _compile_rmsnorm_bwd(
-        N,
-        dtype,
-        dout_dtype,
-        dx_dtype,
-        weight_dtype,
-        db_partial is not None,
-        dres_dtype,
-        dres_out_dtype,
-        dw_partial is not None,
+    _launch_rmsnorm_bwd(
+        x,
+        weight,
+        dout,
+        rstd,
+        dx,
+        dw_partial,
+        db_partial,
+        dresidual_out,
+        dresidual,
+        sm_count,
         per_head,
-        T_hint=T_hint,
+        dw_partial is not None,
+        db_partial is not None,
+        mean,
+        T_hint,
+        is_layernorm,
+        weight_offset,
+    )
+
+
+@lru_cache(maxsize=None)
+def _resolve_bwd_launch(
+    N,
+    dtype,
+    dout_dtype,
+    dx_dtype,
+    weight_dtype,
+    has_db_partial,
+    dres_dtype,
+    dres_out_dtype,
+    has_dw_partial,
+    per_head,
+    T_hint,
+    is_layernorm,
+    config,
+    vecsize=None,
+    tma_aligned=True,
+):
+    dtypes = (dtype, dout_dtype, dx_dtype, weight_dtype, dres_dtype, dres_out_dtype)
+    if vecsize is None:
+        vecsize = math.gcd(N, 128 // max(dt.width for dt in dtypes if dt is not None))
+    config = resolve_rmsnorm_bwd_config(
+        N,
+        dtype.width,
+        dout_dtype.width,
+        vecsize=vecsize,
+        per_head=per_head,
         is_layernorm=is_layernorm,
-        weight_offset=weight_offset,
-    )(x, weight, dout, dresidual_out, rstd, mean, dx, dw_partial, dresidual, db_partial, sm_count)
+        T_hint=T_hint,
+        num_acc=int(has_dw_partial) + int(has_db_partial),
+        config=config,
+        tma_aligned=tma_aligned,
+    )
+    return vecsize, config
 
 
-@jit_cache
 def _compile_rmsnorm_bwd(
     N,
     dtype,
@@ -1302,34 +1706,101 @@ def _compile_rmsnorm_bwd(
     is_layernorm=False,
     weight_offset=0.0,
     config: Optional[RmsNormBwdConfig] = None,
+    vecsize: Optional[int] = None,
+    tma_aligned: bool = True,
+):
+    # Resolve and validate on the host before jit_cache submits work to the
+    # compile pool. Only resolution is lru-cached; _compile_rmsnorm_bwd_kernel
+    # owns the jit_cache directly so cache_clear() / through_pool work cleanly.
+    vecsize, config = _resolve_bwd_launch(
+        N,
+        dtype,
+        dout_dtype,
+        dx_dtype,
+        weight_dtype,
+        has_db_partial,
+        dres_dtype,
+        dres_out_dtype,
+        has_dw_partial,
+        per_head,
+        T_hint,
+        is_layernorm,
+        config,
+        vecsize,
+        tma_aligned,
+    )
+    return _compile_rmsnorm_bwd_kernel(
+        N,
+        dtype,
+        dout_dtype,
+        dx_dtype,
+        weight_dtype,
+        has_db_partial,
+        dres_dtype,
+        dres_out_dtype,
+        has_dw_partial,
+        per_head,
+        is_layernorm,
+        weight_offset,
+        vecsize,
+        config,
+        tma_aligned,
+    )
+
+
+@jit_cache
+def _compile_rmsnorm_bwd_kernel(
+    N,
+    dtype,
+    dout_dtype,
+    dx_dtype,
+    weight_dtype,
+    has_db_partial,
+    dres_dtype,
+    dres_out_dtype,
+    has_dw_partial,
+    per_head,
+    is_layernorm,
+    weight_offset,
+    vecsize,
+    config,
+    tma_aligned=True,
 ):
     batch_sym, batch_partial_sym = cute.sym_int(), cute.sym_int()
     head_sym = cute.sym_int() if per_head else None
     batch_shape = (batch_sym, head_sym) if per_head else (batch_sym,)
-    all_dtypes = [dtype, dout_dtype, dx_dtype, dres_dtype, dres_out_dtype]
-    div = math.gcd(N, *(128 // dt.width for dt in all_dtypes if dt is not None))
-    x_cute, dout_cute, dx_cute, dres_out_cute, dres_cute = [
-        fake_tensor(dt, (*batch_shape, N), div)
-        for dt in [dtype, dout_dtype, dx_dtype, dres_out_dtype, dres_dtype]
+    div = vecsize
+    use_tma = config.uses_tma(N, dtype.width, dout_dtype.width, per_head, tma_aligned=tma_aligned)
+    # TMA requires 16-byte pointer and row-stride alignment on x and dout even when
+    # a wider operand (e.g. fp32 weight) caps vecsize below 128 // dtype.width.
+    div_x = max(div, 128 // dtype.width) if use_tma else div
+    div_dout = max(div, 128 // dout_dtype.width) if use_tma else div
+    x_cute = fake_tensor(dtype, (*batch_shape, N), div_x)
+    dout_cute = fake_tensor(dout_dtype, (*batch_shape, N), div_dout)
+    dx_cute, dres_out_cute, dres_cute = [
+        fake_tensor(dt, (*batch_shape, N), div) for dt in [dx_dtype, dres_out_dtype, dres_dtype]
     ]
     weight_shape = (head_sym, N) if per_head else (N,)
     weight_cute = fake_tensor(weight_dtype, weight_shape, div)
     rstd_cute = fake_tensor(Float32, batch_shape)
     mean_cute = fake_tensor(Float32, batch_shape) if is_layernorm else None
     dw_shape = (batch_partial_sym, head_sym, N) if per_head else (batch_partial_sym, N)
-    dw_partial_cute = fake_tensor(Float32, dw_shape, div) if has_dw_partial else None
-    db_partial_cute = fake_tensor(Float32, dw_shape, div) if has_db_partial else None
+    # Partial accumulators are fp32 (16-byte vector = 4 elems); never over-claim 32B alignment
+    # when 16-bit operands use vecsize=8.
+    dw_div = math.gcd(div, 4)
+    dw_partial_cute = fake_tensor(Float32, dw_shape, dw_div) if has_dw_partial else None
+    db_partial_cute = fake_tensor(Float32, dw_shape, dw_div) if has_db_partial else None
     return cute.compile(
         RMSNormBackward(
             dtype,
             N,
             dout_dtype=dout_dtype,
-            T_hint=T_hint,
             per_head=per_head,
             is_layernorm=is_layernorm,
             weight_offset=weight_offset,
-            num_acc=int(has_dw_partial) + int(has_db_partial),
+            vecsize=vecsize,
             config=config,
+            tma_aligned=tma_aligned,
         ),
         x_cute,
         weight_cute,
@@ -1379,9 +1850,11 @@ def rmsnorm_bwd(
         if has_residual and dresidual is None:
             dresidual = dx
         return dx, dw, None, dresidual
-    dx = torch.empty_like(x)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     if dresidual_out is not None and dresidual_out.dtype != dx.dtype:
-        dresidual = torch.empty_like(x, dtype=dresidual_out.dtype)
+        dresidual = torch.empty_like(
+            x, dtype=dresidual_out.dtype, memory_format=torch.contiguous_format
+        )
     else:
         dresidual = None
     sm_count = get_sm_count(N, device)
@@ -1440,7 +1913,7 @@ def _rmsnorm_bwd_f(
     real fake. Returns (dx, dw_partial); when dresidual_out (same dtype as x)
     is given, the kernel folds the grad-accumulate add into dx (the
     has_residual path). Compiler-facing; eager code uses rmsnorm_bwd()."""
-    dx = torch.empty_like(x)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     dw_partial = torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32)
     _rmsnorm_bwd(
         x,
@@ -1462,7 +1935,7 @@ def _rmsnorm_bwd_f(
 @_rmsnorm_bwd_f.register_fake
 def _(x, weight, dout, rstd, dresidual_out=None, sm_count=0, is_layernorm=False, weight_offset=0.0):
     return (
-        torch.empty_like(x),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
         torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32),
     )
 
@@ -1483,8 +1956,14 @@ def _rmsnorm_bwd_f_dual(
     dresidual_out written twice by one kernel — dx in dx_dtype (a gemm-ready
     operand) and dresidual in dresidual_out's dtype (the stream continuation).
     Returns (dx, dw_partial, dresidual)."""
-    dx = torch.empty_like(x, dtype=dx_dtype if dx_dtype is not None else x.dtype)
-    dresidual = torch.empty_like(x, dtype=dresidual_out.dtype)
+    dx = torch.empty_like(
+        x,
+        dtype=dx_dtype if dx_dtype is not None else x.dtype,
+        memory_format=torch.contiguous_format,
+    )
+    dresidual = torch.empty_like(
+        x, dtype=dresidual_out.dtype, memory_format=torch.contiguous_format
+    )
     dw_partial = torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32)
     _rmsnorm_bwd(
         x,
@@ -1516,9 +1995,13 @@ def _(
     dx_dtype=None,
 ):
     return (
-        torch.empty_like(x, dtype=dx_dtype if dx_dtype is not None else x.dtype),
+        torch.empty_like(
+            x,
+            dtype=dx_dtype if dx_dtype is not None else x.dtype,
+            memory_format=torch.contiguous_format,
+        ),
         torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32),
-        torch.empty_like(x, dtype=dresidual_out.dtype),
+        torch.empty_like(x, dtype=dresidual_out.dtype, memory_format=torch.contiguous_format),
     )
 
 
@@ -1526,6 +2009,7 @@ def _(
     configs=[AutotuneConfig(config=c) for c in get_all_bwd_configs()],
     key=["per_head", "has_dw_partial", "has_db_partial", "is_layernorm"],
     prune_configs_by={"early_config_prune": prune_invalid_rmsnorm_bwd_configs},
+    extra_key_fn=rmsnorm_bwd_tuning_key,
 )
 def rmsnorm_bwd_tuned(
     x: Tensor,
@@ -1572,27 +2056,26 @@ def rmsnorm_bwd_tuned(
             "rmsnorm_bwd_tuned: sm_count is required when neither dw_partial "
             "nor db_partial is provided."
         )
-    N = x.size(-1)
-    dtype, dout_dtype, dx_dtype, weight_dtype, dres_dtype, dres_out_dtype = [
-        torch2cute_dtype_map[t.dtype] if t is not None else None
-        for t in [x, dout, dx, weight, dresidual, dresidual_out]
-    ]
-    _compile_rmsnorm_bwd(
-        N,
-        dtype,
-        dout_dtype,
-        dx_dtype,
-        weight_dtype,
-        has_db_partial,
-        dres_dtype,
-        dres_out_dtype,
-        has_dw_partial,
+    _launch_rmsnorm_bwd(
+        x,
+        weight,
+        dout,
+        rstd,
+        dx,
+        dw_partial,
+        db_partial,
+        dresidual_out,
+        dresidual,
+        sm_count,
         per_head,
-        T_hint=0,
-        is_layernorm=is_layernorm,
-        weight_offset=weight_offset,
+        has_dw_partial,
+        has_db_partial,
+        mean,
+        0,
+        is_layernorm,
+        weight_offset,
         config=config,
-    )(x, weight, dout, dresidual_out, rstd, mean, dx, dw_partial, dresidual, db_partial, sm_count)
+    )
 
 
 class RMSNormFunction(torch.autograd.Function):
@@ -1771,7 +2254,7 @@ def layernorm_fwd(
 
     M, N = x.shape
     device = x.device
-    out = torch.empty_like(x)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
     rstd = torch.empty(M, device=device, dtype=torch.float32) if return_rstd else None
     mean = torch.empty(M, device=device, dtype=torch.float32) if return_mean else None
 
@@ -1813,7 +2296,7 @@ def layernorm_bwd(
     assert weight.dim() == 1, "Weight must be 1D"
     device = x.device
     N = x.size(-1)
-    dx = torch.empty_like(x)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     sm_count = get_sm_count(N, device)
     dw_partial = torch.empty(sm_count, N, device=device, dtype=torch.float32)
     db_partial = torch.empty(sm_count, N, device=device, dtype=torch.float32) if has_bias else None

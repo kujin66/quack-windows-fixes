@@ -361,7 +361,7 @@ class TopKBackward(ReductionBase):
         ]
 
         # Allocate smem for output gradients
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sdX = smem.allocate_tensor(
             mdX.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
         )
@@ -511,7 +511,8 @@ def topk_bwd(
         Input gradients tensor of shape (M, N)
     """
     M, k = dvalues.shape
-    dx = torch.zeros((M, N), dtype=dvalues.dtype, device=dvalues.device)
+    allocate = torch.empty if k else torch.zeros
+    dx = allocate((M, N), dtype=dvalues.dtype, device=dvalues.device)
     _topk_bwd(dvalues, values, indices, k, softmax, dx)
     return dx
 

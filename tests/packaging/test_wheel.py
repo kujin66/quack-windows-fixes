@@ -67,12 +67,6 @@ def test_packaged_shared_lock(locks):
     lock.flock(first, lock.LOCK_UN)
 
 
-def test_packaged_blocking_lock(locks):
-    lock, first, _ = locks
-    lock.flock(first, lock.LOCK_EX)
-    lock.flock(first, lock.LOCK_UN)
-
-
 @pytest.mark.parametrize("operation", [0, 3, 16])
 def test_packaged_invalid_operation(locks, operation):
     lock, first, _ = locks

@@ -68,12 +68,19 @@ jobs:
         with:
           python-version: '3.13.17'
           architecture: ${{ matrix.architecture }}
-      - name: Build and validate wheel
+      - name: Verify native Python architecture
+        shell: python
         env:
           EXPECTED_ARCH: ${{ matrix.architecture }}
         run: |
+          import os
+          import sysconfig
+          expected = ("arm64",) if os.environ["EXPECTED_ARCH"] == "arm64" else ("amd64", "x86_64")
+          platform = sysconfig.get_platform()
+          assert platform.endswith(expected), platform
+      - name: Build and validate wheel
+        run: |
           python -m pip install build pytest
-          python -c "import os, platform; assert platform.machine().lower() in ({'arm64', 'aarch64'} if os.environ['EXPECTED_ARCH'] == 'arm64' else {'amd64', 'x86_64'})"
           python -m build
           python -m pytest --confcutdir=tests/packaging tests/packaging -q
       - uses: actions/upload-artifact@v4

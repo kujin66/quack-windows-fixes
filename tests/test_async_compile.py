@@ -37,6 +37,7 @@ def _run(cmd, **kwargs):
 
     def snapshot(f):
         if sys.platform == "win32":
+            # Preserve delete sharing while the child still holds the temporary file open.
             fd = os.open(f.name, os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY)
             with os.fdopen(fd, "rb") as reader:
                 return reader.read(os.fstat(f.fileno()).st_size).decode(errors="replace")
@@ -89,6 +90,7 @@ def test_run_returns_when_its_process_does(tmp_path):
             kernel32.OpenProcess.restype = wintypes.HANDLE
             kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            # SYNCHRONIZE permits checking liveness without requesting write access.
             handle = kernel32.OpenProcess(0x00100000, False, int(pid_file.read_text()))
             assert handle
             try:
